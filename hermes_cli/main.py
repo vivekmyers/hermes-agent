@@ -2402,23 +2402,47 @@ _SINGLE_PARSER_COMMANDS = (frozenset(_SUBCOMMAND_BY_NAME) - frozenset({"completi
 
 
 def _single_subcommand_target(argv: list[str]) -> str | None:
-    """Narrow only after exact, fixed-width options; let argparse handle the rest."""
+    """Select the light parser only when the invocation owns no other command."""
     from hermes_cli._parser import PRE_ARGPARSE_INHERITED_FLAGS, top_level_value_flag_sets
 
-    required, _ = top_level_value_flag_sets()
+    required, optional = top_level_value_flag_sets()
     fixed = required | {flag for flag, takes_value in PRE_ARGPARSE_INHERITED_FLAGS if takes_value}
+    resume = ("-r", "--resume")
+    tui = False
     i = 0
     while i < len(argv):
         token = argv[i]
         if not token.startswith("-"):
-            return token if token in _SINGLE_PARSER_COMMANDS else None
-        # Abbreviations, short clusters, and --resume multi-word coalescing
-        # may consume extra tokens or trigger top-level help; let argparse decide.
+            return token if not tui and token in _SINGLE_PARSER_COMMANDS else None
+        if token == "--tui":
+            tui = True
+            i += 1
+            continue
+        if tui and token in ("-w", "--worktree"):
+            i += 1
+            continue
+
         flag, sep, _ = token.partition("=")
-        if flag not in fixed or flag in ("-r", "--resume"):
-            return None
-        i += 1 if sep else 2
-    return None
+        if not tui:
+            if flag not in fixed or flag in resume:
+                return None
+            i += 1 if sep else 2
+            continue
+
+        if flag not in fixed and flag not in optional:
+            return None  # Help, unknown flags and abbreviations use the full parser.
+        i += 1
+        if sep:
+            continue
+        if i == len(argv) or argv[i].startswith("-"):
+            if flag in optional:
+                continue
+            return None  # Missing required value: retain the full parser's diagnostics.
+        if (flag in optional or flag in resume) and argv[i] in _BUILTIN_SUBCOMMANDS:
+            return None  # A session operand can also be a subcommand.
+        i += 1
+        # Any further positional token (including multi-word session names) falls back.
+    return "chat" if tui else None
 
 
 def _first_positional_argv() -> str | None:

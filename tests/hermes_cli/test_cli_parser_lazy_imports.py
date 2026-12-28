@@ -7,6 +7,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
 DEFERRED_MODULES = (
@@ -60,9 +62,14 @@ def test_single_subcommand_parser_only_imports_target_subcommand():
     only load that subcommand's module — never unrelated subcommand builders."""
     probe = "\n".join([
         "import sys",
-        "from hermes_cli.main import _build_cli_parser, cmd_status",
+        "from hermes_cli.main import _build_cli_parser, _parse_cli_args, _single_subcommand_target, cmd_status",
         "eager = [m for m in sys.modules if m.startswith('hermes_cli.subcommands.') and m != 'hermes_cli.subcommands._registry']",
         "assert not eager, f'importing main eagerly loaded subcommands: {eager}'",
+        "argv = ['--tui']",
+        "parser, subparsers = _build_cli_parser(only_command=_single_subcommand_target(argv))",
+        "ns = _parse_cli_args(parser, subparsers, argv)",
+        "assert ns.tui and ns.command is None",
+        "assert 'hermes_cli.machines_cmd' not in sys.modules",
         "parser, subparsers = _build_cli_parser(only_command='status')",
         "loaded_sub = sorted(m for m in sys.modules if m.startswith('hermes_cli.subcommands.') and m != 'hermes_cli.subcommands._registry')",
         "assert loaded_sub == ['hermes_cli.subcommands.status'], loaded_sub",
@@ -94,6 +101,12 @@ def test_single_subcommand_target_routing_rules(monkeypatch):
         [],
         ["-h"],
         ["--help"],
+        ["--tui", "--help"],
+        ["--tui", "--unknown"],
+        ["--tui", "unknown-plugin-cmd"],
+        ["--tui", "--resume", "name", "kanban", "status"],
+        ["--tui", "--continue", "status"],
+        ["--tui", "status"],
         ["--he", "status"],
         ["-wh", "status"],
         ["-m", "gpt-4", "--help"],
@@ -118,6 +131,44 @@ def test_single_subcommand_target_routing_rules(monkeypatch):
     _, subparsers = _build_cli_parser()
     registered = set(subparsers.choices.keys())
     assert registered == (_BUILTIN_SUBCOMMANDS - {"help"})
+
+
+@pytest.mark.parametrize(
+    ("argv", "worktree", "resume", "continue_last"),
+    [
+        (["--tui"], False, None, None),
+        (["--profile", "coder", "--tui"], False, None, None),
+        (["--tui", "--worktree"], True, None, None),
+        (["--tui", "--resume", "my session"], False, "my session", None),
+        (["--tui", "--continue"], False, None, True),
+        (["--tui", "--continue", "my session"], False, None, "my session"),
+    ],
+)
+def test_explicit_top_level_tui_uses_chat_parser(
+    monkeypatch, tmp_path, argv, worktree, resume, continue_last
+):
+    from hermes_cli import main
+
+    monkeypatch.setattr(sys, "argv", ["hermes", *argv])
+    target = main._single_subcommand_target(argv)
+    assert target == "chat"
+
+    if argv[0] == "--profile":
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+        monkeypatch.setattr(main, "_explicit_cli_profile", None)
+        monkeypatch.setattr(main._startup_fast, "live_profile_home", lambda _: str(tmp_path))
+        main._apply_profile_override()
+        assert main.explicit_cli_profile() == "coder"
+        assert sys.argv[1:] == ["--tui"]
+        assert main._single_subcommand_target(sys.argv[1:]) == target
+
+    parser, subs = main._build_cli_parser(only_command=target)
+    args = main._parse_cli_args(parser, subs, sys.argv[1:])
+    assert args.command is None  # Still dispatched as implicit chat.
+    assert args.tui is True
+    assert args.worktree is worktree
+    assert args.resume == resume
+    assert args.continue_last == continue_last
 
 
 def test_lazy_dispatch_preserves_ambiguous_option_values(monkeypatch):
